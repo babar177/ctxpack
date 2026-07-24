@@ -3,8 +3,8 @@ import os
 import argparse
 import math
 import re
+import json
 
-# Stopwords for keyword matching
 STOPWORDS = {
     'a', 'about', 'above', 'after', 'again', 'against', 'all', 'am', 'an', 'and',
     'any', 'are', "aren't", 'as', 'at', 'be', 'because', 'been', 'before', 'being',
@@ -31,11 +31,9 @@ IGNORED_FILES = {
 }
 
 def count_tokens(text: str) -> int:
-    """Exact mathematical token count formula: math.ceil(len(text) / 4)"""
     return math.ceil(len(text) / 4)
 
 def is_text_file(filepath: str) -> bool:
-    """Check if a file is plain text by attempting UTF-8 decode."""
     try:
         with open(filepath, 'rb') as f:
             chunk = f.read(8192)
@@ -66,25 +64,45 @@ def score_file(rel_path: str, content: str, task_keywords: set) -> float:
 
 def scan_repository(base_path: str, task_keywords: set):
     scored_files = []
+    excluded_files = []
     
     for root, dirs, files in os.walk(base_path):
+        for d in list(dirs):
+            if d in IGNORED_DIRS or d.startswith('.'):
+                excluded_files.append({
+                    "path": os.path.relpath(os.path.join(root, d), base_path).replace('\\', '/'),
+                    "reason": "Ignored directory / noise"
+                })
+        
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith('.')]
         dirs.sort()
 
         for file in sorted(files):
-            if file in IGNORED_FILES or file.startswith('.'):
-                continue
-            
             full_path = os.path.join(root, file)
             rel_path = os.path.relpath(full_path, base_path).replace('\\', '/')
 
+            if file in IGNORED_FILES or file.startswith('.'):
+                excluded_files.append({
+                    "path": rel_path,
+                    "reason": "Ignored noise/lock file"
+                })
+                continue
+
             if not is_text_file(full_path):
+                excluded_files.append({
+                    "path": rel_path,
+                    "reason": "Binary or non-UTF-8 unreadable file"
+                })
                 continue
 
             try:
                 with open(full_path, 'r', encoding='utf-8', errors='replace') as f:
                     content = f.read()
             except Exception:
+                excluded_files.append({
+                    "path": rel_path,
+                    "reason": "Unreadable file"
+                })
                 continue
 
             score = score_file(rel_path, content, task_keywords)
@@ -96,7 +114,7 @@ def scan_repository(base_path: str, task_keywords: set):
             })
 
     scored_files.sort(key=lambda x: (-x['score'], x['rel_path']))
-    return scored_files
+    return scored_files, excluded_files
 
 def format_tree(files) -> str:
     paths = sorted([f['rel_path'] for f in files])
@@ -105,9 +123,7 @@ def format_tree(files) -> str:
         tree_lines.append(f"  ├── {p}")
     return "\n".join(tree_lines) + "\n\n"
 
-def pack_context(base_path: str, task: str, budget: int, scored_files: list):
-    task_keywords = get_task_keywords(task)
-    
+def pack_context(base_path: str, task: str, budget: int, scored_files: list, initial_excluded: list):
     header = f"# Context Bundle for Task: {task}\n\n"
     current_tokens = count_tokens(header)
     
@@ -115,14 +131,13 @@ def pack_context(base_path: str, task: str, budget: int, scored_files: list):
         sys.stderr.write("Error: Budget too small even for header.\n")
         sys.exit(1)
 
-    included_files = []
+    included_manifest = []
+    excluded_manifest = list(initial_excluded)
     file_contents = []
+    included_files = []
 
     for item in scored_files:
         remaining_budget = budget - current_tokens
-        if remaining_budget < 100:
-            break
-
         rel_path = item['rel_path']
         content = item['content']
         
@@ -131,6 +146,10 @@ def pack_context(base_path: str, task: str, budget: int, scored_files: list):
         wrapper_tokens = count_tokens(file_header + file_footer)
 
         if wrapper_tokens >= remaining_budget:
+            excluded_manifest.append({
+                "path": rel_path,
+                "reason": "Budget limit exceeded (header/wrapper too large)"
+            })
             continue
 
         available_content_budget = remaining_budget - wrapper_tokens
@@ -138,8 +157,16 @@ def pack_context(base_path: str, task: str, budget: int, scored_files: list):
 
         if full_block_tokens <= available_content_budget:
             included_files.append(item)
-            file_contents.append(f"{file_header}{content}{file_footer}")
-            current_tokens += count_tokens(f"{file_header}{content}{file_footer}")
+            block_text = f"{file_header}{content}{file_footer}"
+            file_contents.append(block_text)
+            block_tokens = count_tokens(block_text)
+            current_tokens += block_tokens
+            
+            included_manifest.append({
+                "path": rel_path,
+                "tokens": block_tokens,
+                "reason": f"Rank score: {item['score']:.2f}"
+            })
         else:
             lines = content.splitlines()
             truncated_lines = []
@@ -155,13 +182,34 @@ def pack_context(base_path: str, task: str, budget: int, scored_files: list):
             if truncated_lines:
                 final_content = "\n".join(truncated_lines) + trunc_marker
                 included_files.append(item)
-                file_contents.append(f"{file_header}{final_content}{file_footer}")
-                current_tokens += count_tokens(f"{file_header}{final_content}{file_footer}")
+                block_text = f"{file_header}{final_content}{file_footer}"
+                file_contents.append(block_text)
+                block_tokens = count_tokens(block_text)
+                current_tokens += block_tokens
+
+                included_manifest.append({
+                    "path": rel_path,
+                    "tokens": block_tokens,
+                    "reason": f"Head truncated to fit remaining budget (score: {item['score']:.2f})"
+                })
+            else:
+                excluded_manifest.append({
+                    "path": rel_path,
+                    "reason": "File excluded: Insufficient remaining budget for content"
+                })
 
     tree_str = format_tree(included_files) if included_files else ""
     final_output = header + tree_str + "".join(file_contents)
+    total_used = count_tokens(final_output)
 
-    return final_output, included_files
+    manifest_json = {
+        "budget": budget,
+        "used": total_used,
+        "included": included_manifest,
+        "excluded": excluded_manifest
+    }
+
+    return final_output, manifest_json
 
 def main():
     parser = argparse.ArgumentParser(description="ctxpack CLI context generator")
@@ -182,9 +230,9 @@ def main():
         sys.exit(1)
 
     task_keywords = get_task_keywords(args.task)
-    scored_files = scan_repository(args.path, task_keywords)
+    scored_files, excluded_files = scan_repository(args.path, task_keywords)
     
-    output_str, included = pack_context(args.path, args.task, args.budget, scored_files)
+    output_str, manifest_data = pack_context(args.path, args.task, args.budget, scored_files, excluded_files)
 
     if args.out:
         with open(args.out, 'w', encoding='utf-8') as f:
@@ -193,9 +241,10 @@ def main():
         sys.stdout.write(output_str)
 
     if args.manifest:
-        manifest_data = [f['rel_path'] for f in included]
         with open(args.manifest, 'w', encoding='utf-8') as f:
-            f.write("\n".join(manifest_data) + "\n")
+            json.dump(manifest_data, f, indent=2)
+    else:
+        sys.stderr.write(f"Packed {len(manifest_data['included'])} files into {manifest_data['used']}/{manifest_data['budget']} tokens.\n")
 
     sys.exit(0)
 
