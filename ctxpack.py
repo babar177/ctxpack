@@ -68,9 +68,8 @@ def scan_repository(base_path: str, task_keywords: set):
     scored_files = []
     
     for root, dirs, files in os.walk(base_path):
-        # Ignore noise directories in-place
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith('.')]
-        dirs.sort()  # Ensure deterministic traversal order
+        dirs.sort()
 
         for file in sorted(files):
             if file in IGNORED_FILES or file.startswith('.'):
@@ -96,7 +95,6 @@ def scan_repository(base_path: str, task_keywords: set):
                 'score': score
             })
 
-    # Sort deterministically: highest score first, then alphabetically by relative path
     scored_files.sort(key=lambda x: (-x['score'], x['rel_path']))
     return scored_files
 
@@ -110,7 +108,6 @@ def format_tree(files) -> str:
 def pack_context(base_path: str, task: str, budget: int, scored_files: list):
     task_keywords = get_task_keywords(task)
     
-    # 1. Prepare Header
     header = f"# Context Bundle for Task: {task}\n\n"
     current_tokens = count_tokens(header)
     
@@ -121,14 +118,86 @@ def pack_context(base_path: str, task: str, budget: int, scored_files: list):
     included_files = []
     file_contents = []
 
-    # Filter/Truncate files to fit budget
     for item in scored_files:
         remaining_budget = budget - current_tokens
         if remaining_budget < 100:
-            break  # Skip if remaining budget is too low for meaningful snippet
+            break
 
         rel_path = item['rel_path']
         content = item['content']
         
         file_header = f"## File: {rel_path}\n```\n"
-        file_footer = "\n
+        file_footer = "\n```\n\n"
+        wrapper_tokens = count_tokens(file_header + file_footer)
+
+        if wrapper_tokens >= remaining_budget:
+            continue
+
+        available_content_budget = remaining_budget - wrapper_tokens
+        full_block_tokens = count_tokens(content)
+
+        if full_block_tokens <= available_content_budget:
+            included_files.append(item)
+            file_contents.append(f"{file_header}{content}{file_footer}")
+            current_tokens += count_tokens(f"{file_header}{content}{file_footer}")
+        else:
+            lines = content.splitlines()
+            truncated_lines = []
+            trunc_marker = "\n[... truncated remaining content ...]"
+            
+            for line in lines:
+                candidate = "\n".join(truncated_lines + [line]) + trunc_marker
+                if count_tokens(candidate) <= available_content_budget:
+                    truncated_lines.append(line)
+                else:
+                    break
+            
+            if truncated_lines:
+                final_content = "\n".join(truncated_lines) + trunc_marker
+                included_files.append(item)
+                file_contents.append(f"{file_header}{final_content}{file_footer}")
+                current_tokens += count_tokens(f"{file_header}{final_content}{file_footer}")
+
+    tree_str = format_tree(included_files) if included_files else ""
+    final_output = header + tree_str + "".join(file_contents)
+
+    return final_output, included_files
+
+def main():
+    parser = argparse.ArgumentParser(description="ctxpack CLI context generator")
+    parser.add_argument("--path", required=True, help="Path to the directory to scan")
+    parser.add_argument("--task", required=True, help="Task description")
+    parser.add_argument("--budget", required=True, type=int, help="Token budget limit")
+    parser.add_argument("--out", required=False, help="Output file path")
+    parser.add_argument("--manifest", required=False, help="Manifest output path")
+
+    args = parser.parse_args()
+
+    if not os.path.exists(args.path) or not os.path.isdir(args.path):
+        sys.stderr.write(f"Error: Path '{args.path}' does not exist or is not a directory.\n")
+        sys.exit(2)
+
+    if args.budget <= 0:
+        sys.stderr.write("Error: Budget must be greater than 0.\n")
+        sys.exit(1)
+
+    task_keywords = get_task_keywords(args.task)
+    scored_files = scan_repository(args.path, task_keywords)
+    
+    output_str, included = pack_context(args.path, args.task, args.budget, scored_files)
+
+    if args.out:
+        with open(args.out, 'w', encoding='utf-8') as f:
+            f.write(output_str)
+    else:
+        sys.stdout.write(output_str)
+
+    if args.manifest:
+        manifest_data = [f['rel_path'] for f in included]
+        with open(args.manifest, 'w', encoding='utf-8') as f:
+            f.write("\n".join(manifest_data) + "\n")
+
+    sys.exit(0)
+
+if __name__ == "__main__":
+    main()
